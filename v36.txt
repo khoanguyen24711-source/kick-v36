@@ -1,0 +1,197 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRutils.h>
+#include <WiFi.h>
+#include "esp_wifi.h"
+#include <vector>
+
+// --- 固定設定 (v29.txt継承 + 掟) ---
+const uint16_t kSendPin = 25; 
+const uint16_t kRecvPin = 32;
+const int SCAN_TIME_V27 = 27000; // 聖なる27秒 [cite: 2025-12-28]
+
+IRrecv irrecv(kRecvPin);
+IRsend irsend(kSendPin);
+decode_results results;
+
+struct IRData {
+  String name; uint64_t code; uint16_t bits; decode_type_t type;
+};
+struct SignalData { // 追加：電波データ用
+  String ssid; String mac; int rssi;
+};
+
+std::vector<IRData> irList;
+std::vector<SignalData> sigList; // 追加：電波リスト
+int currentTab = 0; // 0:HOME, 1:IR_LIST, 2:WIFI_LIST
+int scrollY = 0; 
+int lastTouchY = -1;
+String broMessage = "V27 SIGINT FUSION!";
+
+// --- LovyanGFX 設定 (v29.txtのLGFXクラスを完全継承) ---
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14;
+      c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config();
+      c.pin_cs = 15; c.pin_rst = 4; c.panel_width = 320; c.panel_height = 480; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; _l.config(c); _p.setLight(&_l); } 
+    { auto c = _t.config(); c.pin_cs = 33; c.spi_host = HSPI_HOST; c.bus_shared = true;
+      c.x_min = 0; c.x_max = 319; c.y_min = 0; c.y_max = 479; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+// --- キャラクター描画 (v29.txtパーツ構成) ---
+void drawBlobman(int x, int y, String eye = "^ ^", String mouth = " ◡ ") {
+  lcd.fillRect(x-40, y-80, 80, 15, TFT_WHITE);
+  lcd.fillRect(x-40, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x+25, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x-40, y, 80, 15, TFT_WHITE);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.setTextSize(2);
+  lcd.drawString(eye, x-15, y-45);
+  lcd.drawString(mouth, x-15, y-20);
+}
+
+// --- 27秒電波スキャン実行 (簡略化なし) ---
+void runWifiScan() {
+  broMessage = "SCANNING..."; drawUI();
+  unsigned long start = millis();
+  sigList.clear();
+  while(millis() - start < SCAN_TIME_V27) {
+    int n = WiFi.scanNetworks();
+    for (int i = 0; i < n && sigList.size() < 27; i++) {
+      sigList.push_back({WiFi.SSID(i), WiFi.BSSIDstr(i), WiFi.RSSI(i)});
+      lcd.setCursor(10, 400); lcd.setTextColor(TFT_GREEN);
+      lcd.printf("HEX: %02X %02X", WiFi.RSSI(i), i); // 16進数ダンプ
+    }
+    delay(500);
+  }
+  broMessage = "SIGINT COMPLETE!"; currentTab = 2; drawUI();
+}
+
+// --- UI描画 (v29.txtの構造に電波タブを追加) ---
+void drawUI() {
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK);
+  lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+  
+  if (currentTab == 0) { // HOME
+    lcd.drawCenterString("[ SYSTEM: READY V27 ]", 160, 10);
+    drawBlobman(100, 250);
+    lcd.drawRect(210, 80, 100, 80, TFT_WHITE); lcd.drawCenterString("IR_SCAN", 260, 110);
+    lcd.drawRect(210, 180, 100, 80, TFT_WHITE); lcd.drawCenterString("IR_LIST", 260, 210);
+    // 追加：電波スキャンボタン
+    lcd.drawRect(210, 280, 100, 80, TFT_CYAN); lcd.drawCenterString("WIFI", 260, 310);
+  } 
+  else if (currentTab == 1) { // IR LIST (v29.txtロジック)
+    lcd.drawCenterString("[ IR SIGNAL LIST ]", 160, 10);
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 80 + (i * 65) + scrollY;
+      if (itemY > 30 && itemY < 410) { 
+        lcd.drawRect(10, itemY, 180, 50, TFT_WHITE);
+        lcd.setCursor(20, itemY + 15); lcd.print(irList[i].name);
+        lcd.drawRect(200, itemY, 105, 50, TFT_RED); lcd.drawCenterString("SEND", 252, itemY + 15);
+      }
+    }
+    lcd.fillRect(0, 410, 320, 70, TFT_BLACK); lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435);
+  } 
+  else if (currentTab == 2) { // WIFI LIST (新規追加：16進数要素あり)
+    lcd.drawCenterString("[ CAPTURED SIGNALS ]", 160, 10);
+    for (int i = 0; i < (int)sigList.size(); i++) {
+      int itemY = 80 + (i * 65) + scrollY;
+      if (itemY > 30 && itemY < 410) {
+        lcd.drawRect(10, itemY, 300, 50, TFT_GREEN);
+        lcd.setCursor(20, itemY + 15); 
+        lcd.printf("%s | HEX: %02X", sigList[i].ssid.substring(0,10).c_str(), sigList[i].rssi);
+      }
+    }
+    lcd.fillRect(0, 410, 320, 70, TFT_BLACK); lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435);
+  }
+  
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+void setup() {
+  irrecv.enableIRIn();
+  irsend.begin();
+  lcd.init();
+  lcd.setRotation(0);
+  lcd.setBrightness(255); // バックライト27番ピンを確実に光らせる
+  uint16_t calibrateData[8] = { 250, 3600, 250, 250, 3600, 3600, 3600, 250 };
+  lcd.setTouchCalibrate(calibrateData);
+  drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab == 0) {
+      if (tx > 210 && ty > 80 && ty < 160) { // IR_SCAN
+        while(irrecv.decode(&results)) { irrecv.resume(); } 
+        irrecv.resume(); 
+        broMessage = "IR SCANNING..."; drawUI();
+        unsigned long start = millis();
+        while(millis() - start < 5000) {
+          if (irrecv.decode(&results)) {
+            if (results.value > 0) {
+              irList.push_back({"SIG " + String(irList.size()+1), results.value, (uint16_t)results.bits, results.decode_type});
+              broMessage = "CAPTURED!"; drawUI(); delay(400);
+            }
+            irrecv.resume();
+          }
+        }
+        drawUI();
+      } 
+      else if (tx > 210 && ty > 180 && ty < 260) { // IR_LIST
+        currentTab = 1; scrollY = 0; drawUI();
+      }
+      else if (tx > 210 && ty > 280 && ty < 360) { // WIFI SCAN (WIFIボタン)
+        runWifiScan();
+      }
+    } else { // LIST TAB (1 or 2)
+      if (tx > 210 && ty > 420) { // BACKボタン
+        currentTab = 0; drawUI(); delay(200); return;
+      }
+      // スクロール処理 (v29.txtのロジックを完全再現)
+      if (tx <= 195 && ty > 40 && ty < 410) {
+        if (lastTouchY != -1) {
+          int move = ty - lastTouchY;
+          if (abs(move) > 2) {
+            scrollY += move;
+            if (scrollY > 0) scrollY = 0;
+            int limit = -((currentTab == 1 ? irList.size() : sigList.size()) * 65 - 300);
+            if (scrollY < limit) scrollY = limit;
+            drawUI();
+          }
+        }
+        lastTouchY = ty;
+      }
+      // IR送信判定 (Tab 1のみ)
+      if (currentTab == 1 && tx > 195 && ty > 40 && ty < 410) {
+        for (int i = 0; i < (int)irList.size(); i++) {
+          int itemY = 80 + (i * 65) + scrollY;
+          if (ty >= itemY - 5 && ty <= itemY + 55) {
+            irsend.send(irList[i].type, irList[i].code, irList[i].bits);
+            irrecv.enableIRIn(); 
+            broMessage = "KICK: " + irList[i].name;
+            drawUI(); delay(200); return;
+          }
+        }
+      }
+    }
+  } else {
+    lastTouchY = -1;
+  }
+  delay(10);
+}
